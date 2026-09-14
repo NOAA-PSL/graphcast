@@ -22,7 +22,6 @@ from jax.scipy.linalg import solve_triangular
 from typing_extensions import Protocol
 import numpy as np
 import jax.numpy as jnp
-import jax.debug as jdb
 
 
 # (total loss per sample, loss per variable per sample)
@@ -67,6 +66,7 @@ def stacked_mse(
     binary_mask: Optional[chex.Array | None] = None,
     use_mahalanobis_loss: Optional[bool] = False,
     covariance: Optional[chex.Array | None] = None,
+    covariance_cholesky_factor_L: Optional[chex.Array | None] = None,
 ) -> StackedLossAndDiagnostics:
     """A very streamlined MSE loss function
     preserves final channel dimension
@@ -79,26 +79,63 @@ def stacked_mse(
     def mahalanobis_loss(pred, target, L):
         """
         pred, target:
-        L: [ch, ch] (lower triangular component of the cholesky decomp of cov)
+        L: [ch, ch] (global) OR [lat, lon, ch, ch] (spatially-varying)
+            (lower triangular component of the cholesky decomp of cov)
+
+        Returns:
+            mahalanobis_sq: [batch, lat, lon, ch]
+            cov_invalid: [lat, lon] bool, True where L was NaN (e.g. land /
+                missing-data grid cells) and had to be substituted with the
+                identity to compute a finite (but meaningless) result there.
+                Callers must mask these locations out explicitly -- see the
+                comment below on why the loss *value* alone can't be trusted
+                to signal this anymore.
         """
         diff = pred - target  # shape: [(b)atch, lat, lon, (ch)annels]
         b, nlat, nlon, ch = diff.shape
-        diff_flat = diff.reshape(-1, ch)  # [N, ch] where N = b*lat*lon
- 
-        # Apply L^{-1} to each error vector: Mahalanobis transform
-        #jdb.print("starting solving system of linear equation")
-        L_inv = jnp.linalg.inv(L) # (ch, ch)
-        z = diff_flat @ L_inv.T   # (N, ch)
-        #z_T = solve_triangular(L, diff_flat.T, lower=True)  # [ch, N]
-        #jdb.print("solved the linear system")
-        #z = z_T.T  # [N, Ch]
+        eye = jnp.eye(ch, dtype=L.dtype)
+
+        # Check if L is spatially varying
+        if L.ndim == 4: # [lat, lon, ch, ch]
+            # Some grid cells (e.g. land / missing-data locations) can have
+            # NaN entries in L. Inverting those unconditionally and only
+            # masking the resulting loss *value* downstream still leaks NaN
+            # into the gradient: jax.grad(where(mask, f(x), 0)) computes
+            # mask * grad(f(x)), and 0 * nan == nan. Since parameters are
+            # shared across every grid cell, one poisoned cell would NaN the
+            # whole model's gradient on the first step. Swap in the identity
+            # (safely invertible) before inverting, so no NaN ever enters the
+            # graph -- but that also means the loss value at these locations
+            # is no longer NaN, so we must return `cov_invalid` explicitly
+            # for the caller to mask, instead of relying on NaN-detection.
+            cov_invalid = jnp.isnan(L).any(axis=(-2, -1))  # [lat, lon]
+            safe_L = jnp.where(cov_invalid[..., None, None], eye, L)
+            L_inv = jnp.linalg.inv(safe_L)  # [lat, lon, ch, ch]
+
+            # Einsum to apply different L_inv at each spatial location
+            # diff: [b, lat, lon, ch]
+            # L_inv.T: [lat, lon, ch, ch] -> we want [lat, lon, ch_out, ch_in]
+            z = jnp.einsum('bijk,ijlk->bijl', diff, L_inv)  # [b, lat, lon, ch]
+            # Note: note the indexing ijlk instead of ijkl to make sure that
+            # diff @ L_inv.T is computed instead of diff @ L_inv
+
+        else:
+            diff_flat = diff.reshape(-1, ch)  # [N, ch] where N = b*lat*lon
+            # Apply L^{-1} to each error vector: Mahalanobis transform
+            # (see the cov_invalid comment above -- same reasoning applies
+            # here, even though a global covariance is not expected to
+            # contain NaN)
+            cov_invalid = jnp.isnan(L).any()
+            safe_L = jnp.where(cov_invalid, eye, L)
+            L_inv = jnp.linalg.inv(safe_L) # (ch, ch)
+            z = diff_flat @ L_inv.T   # (N, ch)
+            z = z.reshape(b, nlat, nlon, ch)  # [b, lat, lon, ch]
+            cov_invalid = jnp.broadcast_to(cov_invalid, (nlat, nlon))
 
         # Square (per-channel contribution) — keep same shape as input
-        mahalanobis_sq_flat = z**2  # [N, Ch]
-        mahalanobis_sq = mahalanobis_sq_flat.reshape(b, nlat, nlon, ch)  # same as pred 
-       
-        return mahalanobis_sq
+        mahalanobis_sq = z**2  # [N, Ch]
 
+        return mahalanobis_sq, cov_invalid
 
     # handle potential broadcasting to batch dimension
     if predictions.ndim == 3:
@@ -109,16 +146,32 @@ def stacked_mse(
             weights = weights[None]
 
     # compute loss
+    cov_invalid = None
     if use_mahalanobis_loss and covariance is not None:
-        # Cholesky decomposition: L @ L.T
-        L = jnp.linalg.cholesky(covariance)  # [ch, ch]
-        loss = mahalanobis_loss(predictions, targets, L) 
+        # If both are satisfied, then covariance_cholesky_factor_L would not be None
+        loss, cov_invalid = mahalanobis_loss(predictions, targets, covariance_cholesky_factor_L)
     else:
         loss = (predictions - targets)**2
-    
-    # mask
+
+    # Create a mask for valid (non-NaN) loss values
+    # Check across the channel dimension - if ANY channel has NaN at this
+    # (lat, lon), mask out that location
+    valid_loss_mask = ~jnp.isnan(loss).any(axis=-1, keepdims=True)  # [batch, lat, lon, 1]
+    if cov_invalid is not None:
+        # mahalanobis_loss substitutes a safe placeholder for NaN covariance
+        # entries so gradients stay finite, which means `loss` itself is no
+        # longer NaN at those locations -- so isnan(loss) alone can't catch
+        # them anymore. Mask them out explicitly instead.
+        valid_loss_mask = valid_loss_mask & ~cov_invalid[None, :, :, None]
+
+    # Combine with the existing binary_mask
     if binary_mask is not None:
-        loss *= binary_mask
+        enhanced_mask = binary_mask * valid_loss_mask
+    else:
+        enhanced_mask = valid_loss_mask
+
+    # Apply the enhanced mask
+    loss = jnp.where(enhanced_mask, loss, 0.0)
 
     # weight the loss, if provided
     if weights is not None:
@@ -127,24 +180,19 @@ def stacked_mse(
     # recall prediction shape is (samples (batch), lat, lon, channels)
     loss_per_sample_channel = loss.sum(axis=latlon)
 
-    if binary_mask is not None:
-        denom = binary_mask
-        denom_sum = denom.sum(axis=latlon)
+    # Normalize appropriately
+    denom = enhanced_mask
+    denom_sum = denom.sum(axis=latlon)
 
-        # Avoid division by zero
-        loss_per_sample_channel = jnp.where(
-                denom_sum > 0,
-                loss_per_sample_channel/denom_sum,
-                0.0,
-        )
-    else:
-        denom_sum = jnp.size(loss, axis=latlon) 
-        loss_per_sample_channel = loss_per_sample_channel/denom_sum
-
+    # Avoid division by zero
+    loss_per_sample_channel = jnp.where(
+        denom_sum > 0,
+        loss_per_sample_channel/denom_sum,
+        0.0,
+    )
     loss_per_sample = loss_per_sample_channel.sum(axis=-1)
-    
-    return loss_per_sample, loss_per_sample_channel
 
+    return loss_per_sample, loss_per_sample_channel
 
 def weighted_mse_per_level(
     predictions: xarray.Dataset,
